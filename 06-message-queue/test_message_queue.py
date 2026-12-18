@@ -35,19 +35,25 @@ class QueueTest(unittest.TestCase):
         self.assertTrue(self.queue.delete(held.receipt))
         self.assertEqual(self.queue.send("reused", message_id=held.id), held.id)
 
-    def test_a_dead_letter_collision_does_not_lose_the_source_message(self) -> None:
+    def test_queues_on_one_topic_can_share_a_dead_letter_queue(self) -> None:
+        # Both copies have the same id. Parking the second must not fail, or it would block
+        # every message behind it.
         parked = Queue("dead", 10, clock=self.clock)
-        queue = Queue("q", 10, max_receives=1, dead_letter=parked, clock=self.clock)
-        parked.send("older", "same")
-        queue.send("newer", "same")
-        queue.receive()
+        topic = Topic("orders")
+        queues = [Queue(name, 10, max_receives=1, dead_letter=parked, clock=self.clock)
+                  for name in ("billing", "email")]
+        for queue in queues:
+            topic.subscribe(queue)
+        bad = topic.publish("bad")
+        topic.publish("good")
+        for queue in queues:
+            self.assertEqual(queue.receive().body, "bad")
         self.clock.now += 10
-        with self.assertRaises(ValueError):
-            queue.receive()
-        self.assertEqual(len(queue), 1)
-        parked.delete(parked.receive().receipt)
-        self.assertIsNone(queue.receive())
-        self.assertEqual(parked.receive().body, "newer")
+        self.assertEqual([queue.receive().body for queue in queues], ["good", "good"])
+        copies = [parked.receive(), parked.receive()]
+        self.assertEqual([copy.id for copy in copies], [bad, bad])
+        self.assertEqual([parked.delete(copy.receipt) for copy in copies], [True, True])
+        self.assertEqual(len(parked), 0)
 
     def test_empty_queue_returns_none(self) -> None:
         self.assertIsNone(self.queue.receive())
